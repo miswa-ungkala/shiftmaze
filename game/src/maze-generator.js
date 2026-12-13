@@ -1,148 +1,124 @@
-// Seeded maze generation: recursive backtracker + braiding (loops), then
-// shift gates and cracked walls placed on real walls. The base maze is always
-// fully connected with every gate CLOSED, so a wall shift can open a shortcut
-// or close one, but can never seal the player in. That invariant is the game.
-export const NORTH = 1, EAST = 2, SOUTH = 4, WEST = 8;
-export const DIRS = [
-  { bit: NORTH, dx: 0, dy: -1, opp: SOUTH, name: "north" },
-  { bit: EAST, dx: 1, dy: 0, opp: WEST, name: "east" },
-  { bit: SOUTH, dx: 0, dy: 1, opp: NORTH, name: "south" },
-  { bit: WEST, dx: -1, dy: 0, opp: EAST, name: "west" },
-];
+import { makeRng, rngInt, shuffle } from "./seeded-random.js";
 
-export function mulberry32(seed) {
-  let a = seed >>> 0;
-  return function nextRandom() {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
+// Tile codes
+export const T = { WALL: 0, FLOOR: 1, EXIT: 2, DOOR: 3, GATE: 4, TRAP: 5, CURRENT: 6 };
+const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 
-export function cellIndex(cols, x, y) { return y * cols + x; }
-export function cellXY(cols, i) { return { x: i % cols, y: Math.floor(i / cols) }; }
-
-export function generateMaze(cols, rows, seed, gateCount, crackedCount) {
-  const rand = mulberry32(seed);
-  const walls = new Uint8Array(cols * rows).fill(15);
-  const seen = new Uint8Array(cols * rows);
-  const stack = [0];
-  seen[0] = 1;
+// Recursive-backtracker maze on odd grid, then braid loops, place exit far from
+// start, key + locked doors on the solution path, tide gates on shortcuts,
+// traps/currents/relics on dead ends and branches. Elevation rises with BFS
+// distance from start so the flood eats the early maze first.
+export function generateChamber(ch, seed) {
+  const rng = makeRng(seed);
+  const { w, h } = ch;
+  const grid = new Array(w * h).fill(T.WALL);
+  const at = (x, y) => y * w + x;
+  const stack = [[1, 1]];
+  grid[at(1, 1)] = T.FLOOR;
   while (stack.length) {
-    const cur = stack[stack.length - 1];
-    const { x, y } = cellXY(cols, cur);
-    const options = DIRS.filter((d) => {
-      const nx = x + d.dx, ny = y + d.dy;
-      return nx >= 0 && ny >= 0 && nx < cols && ny < rows && !seen[cellIndex(cols, nx, ny)];
-    });
-    if (!options.length) { stack.pop(); continue; }
-    const d = options[Math.floor(rand() * options.length)];
-    const nxt = cellIndex(cols, x + d.dx, y + d.dy);
-    walls[cur] &= ~d.bit;
-    walls[nxt] &= ~d.opp;
-    seen[nxt] = 1;
-    stack.push(nxt);
+    const [cx, cy] = stack[stack.length - 1];
+    const opts = DIRS.map(([dx, dy]) => [cx + dx * 2, cy + dy * 2, cx + dx, cy + dy])
+      .filter(([nx, ny]) => nx > 0 && ny > 0 && nx < w - 1 && ny < h - 1 && grid[at(nx, ny)] === T.WALL);
+    if (!opts.length) { stack.pop(); continue; }
+    const [nx, ny, mx, my] = opts[rngInt(rng, opts.length)];
+    grid[at(mx, my)] = T.FLOOR; grid[at(nx, ny)] = T.FLOOR;
+    stack.push([nx, ny]);
   }
-  // Braid: knock through ~18% of remaining internal walls so routes loop and
-  // a wrong turn is a detour with a price, not a dead corridor every time.
-  const internalWalls = [];
-  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
-    const i = cellIndex(cols, x, y);
-    if (x + 1 < cols && (walls[i] & EAST)) internalWalls.push({ a: i, b: i + 1, bit: EAST, opp: WEST });
-    if (y + 1 < rows && (walls[i] & SOUTH)) internalWalls.push({ a: i, b: i + cols, bit: SOUTH, opp: NORTH });
+  // Braid: knock extra walls so routes (and wrong turns) exist.
+  let braids = Math.floor(w * h / 28);
+  while (braids-- > 0) {
+    const x = 1 + rngInt(rng, w - 2), y = 1 + rngInt(rng, h - 2);
+    if (grid[at(x, y)] === T.WALL &&
+        ((grid[at(x - 1, y)] !== T.WALL && grid[at(x + 1, y)] !== T.WALL) ||
+         (grid[at(x, y - 1)] !== T.WALL && grid[at(x, y + 1)] !== T.WALL)))
+      grid[at(x, y)] = T.FLOOR;
   }
-  shuffle(internalWalls, rand);
-  const braidCount = Math.floor(internalWalls.length * 0.16);
-  for (let k = 0; k < braidCount; k++) {
-    const w = internalWalls[k];
-    walls[w.a] &= ~w.bit;
-    walls[w.b] &= ~w.opp;
+  const dist = bfs(grid, w, h, 1, 1);
+  let exit = [w - 2, h - 2], best = -1;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++)
+    if (grid[at(x, y)] === T.FLOOR && dist[at(x, y)] + x + y > best) { best = dist[at(x, y)] + x + y; exit = [x, y]; }
+  grid[at(exit[0], exit[1])] = T.EXIT;
+  const path = tracePath(grid, w, h, 1, 1, exit[0], exit[1]);
+  // Locked doors sit ON the solution path; keys sit off it, earlier.
+  const doors = [], keys = [];
+  for (let i = 0; i < ch.doors; i++) {
+    const idx = Math.floor(path.length * (0.45 + 0.18 * i));
+    const [dx, dy] = path[Math.min(idx, path.length - 2)];
+    if (grid[at(dx, dy)] === T.FLOOR) { grid[at(dx, dy)] = T.DOOR; doors.push([dx, dy]); }
   }
-  // Shift gates + cracked walls live on walls that survived braiding.
-  const rest = internalWalls.slice(braidCount);
-  const gates = rest.slice(0, gateCount).map((w, k) => ({ ...w, phase: k % 2, id: k }));
-  const cracked = rest.slice(gateCount, gateCount + crackedCount).map((w, k) => ({ ...w, id: k, broken: false }));
-  return { cols, rows, walls, gates, cracked, seed };
+  const offPath = [];
+  const onPath = new Set(path.map(([x, y]) => at(x, y)));
+  // Keys/relics must be reachable WITHOUT opening a door, or the chamber locks itself.
+  const reach = bfs(grid, w, h, 1, 1, t => t !== T.WALL && t !== T.DOOR);
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++)
+    if (grid[at(x, y)] === T.FLOOR && !onPath.has(at(x, y)) && dist[at(x, y)] > 4 && reach[at(x, y)] >= 0) offPath.push([x, y]);
+  shuffle(rng, offPath);
+  if (offPath.length < ch.doors + 3) {
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++)
+      if (grid[at(x, y)] === T.FLOOR && reach[at(x, y)] > 3 && !(x === 1 && y === 1))
+        offPath.push([x, y]);
+    shuffle(rng, offPath);
+  }
+  for (let i = 0; i < ch.doors && offPath.length; i++) keys.push(offPath.pop());
+  // Tide gates: shortcut tiles that open/close with the tide cycle.
+  const gates = [];
+  for (let i = 0; i < 3 && offPath.length; i++) {
+    const [gx, gy] = offPath.pop();
+    grid[at(gx, gy)] = T.GATE; gates.push([gx, gy]);
+  }
+  // Traps + currents scattered on floors away from start.
+  const floors = [];
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++)
+    if (grid[at(x, y)] === T.FLOOR && dist[at(x, y)] > 6) floors.push([x, y]);
+  shuffle(rng, floors);
+  const traps = [];
+  for (let i = 0; i < ch.traps && floors.length; i++) {
+    const [tx, ty] = floors.pop(); grid[at(tx, ty)] = T.TRAP; traps.push([tx, ty]);
+  }
+  const currents = [];
+  for (let i = 0; i < 4 && floors.length; i++) {
+    const [cx, cy] = floors.pop(); grid[at(cx, cy)] = T.CURRENT;
+    currents.push({ x: cx, y: cy, dir: rngInt(rng, 4) });
+  }
+  // Relics reward detours: farthest off-path floors.
+  const relics = offPath.slice(0, 3).map(([x, y]) => ({ x, y, taken: false }));
+  // Elevation 0..1 from BFS distance: flood arrives from the intake.
+  const maxD = Math.max(...dist.filter(d => d >= 0));
+  const elev = dist.map(d => (d < 0 ? 1 : d / maxD));
+  return { grid, w, h, start: [1, 1], exit, path, doors, keys, gates, traps, currents, relics, elev, dist };
 }
 
-function shuffle(arr, rand) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(rand() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
-// A gate is passable when its phase matches the maze's current shift phase.
-export function gateIsOpen(gate, shiftPhase) { return gate.phase === shiftPhase; }
-
-export function edgePassable(maze, from, dir, shiftPhase) {
-  const { cols, rows, walls } = maze;
-  const { x, y } = cellXY(cols, from);
-  const nx = x + dir.dx, ny = y + dir.dy;
-  if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) return false;
-  if (!(walls[from] & dir.bit)) return true;
-  const to = cellIndex(cols, nx, ny);
-  for (const g of maze.gates) {
-    if ((g.a === from && g.b === to) || (g.a === to && g.b === from)) return gateIsOpen(g, shiftPhase);
-  }
-  for (const c of maze.cracked) {
-    if (c.broken && ((c.a === from && c.b === to) || (c.a === to && c.b === from))) return true;
-  }
-  return false;
-}
-
-export function neighboursOf(maze, from, shiftPhase) {
-  const out = [];
-  for (const d of DIRS) {
-    if (edgePassable(maze, from, d, shiftPhase)) {
-      const { x, y } = cellXY(maze.cols, from);
-      out.push(cellIndex(maze.cols, x + d.dx, y + d.dy));
-    }
-  }
-  return out;
-}
-
-// Breadth-first shortest path (cell indices, inclusive) or null.
-export function findPath(maze, start, goal, shiftPhase) {
-  if (start === goal) return [start];
-  const prev = new Int32Array(maze.cols * maze.rows).fill(-2);
-  prev[start] = -1;
-  const queue = [start];
-  for (let head = 0; head < queue.length; head++) {
-    const cur = queue[head];
-    for (const nxt of neighboursOf(maze, cur, shiftPhase)) {
-      if (prev[nxt] !== -2) continue;
-      prev[nxt] = cur;
-      if (nxt === goal) {
-        const path = [goal];
-        let p = cur;
-        while (p !== -1) { path.push(p); p = prev[p]; }
-        return path.reverse();
-      }
-      queue.push(nxt);
-    }
-  }
-  return null;
-}
-
-export function distanceField(maze, goal, shiftPhase) {
-  const dist = new Int32Array(maze.cols * maze.rows).fill(-1);
-  dist[goal] = 0;
-  const queue = [goal];
-  for (let head = 0; head < queue.length; head++) {
-    const cur = queue[head];
-    for (const nxt of neighboursOf(maze, cur, shiftPhase)) {
-      if (dist[nxt] !== -1) continue;
-      dist[nxt] = dist[cur] + 1;
-      queue.push(nxt);
+export function bfs(grid, w, h, sx, sy, passable) {
+  const dist = new Array(w * h).fill(-1);
+  const q = [[sx, sy]]; dist[sy * w + sx] = 0;
+  const ok = passable || (t => t !== T.WALL);
+  while (q.length) {
+    const [x, y] = q.shift();
+    for (const [dx, dy] of DIRS) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      if (dist[ny * w + nx] >= 0 || !ok(grid[ny * w + nx])) continue;
+      dist[ny * w + nx] = dist[y * w + x] + 1; q.push([nx, ny]);
     }
   }
   return dist;
 }
 
-export function isDeadEnd(maze, cell, shiftPhase) {
-  return neighboursOf(maze, cell, shiftPhase).length === 1;
+export function tracePath(grid, w, h, sx, sy, tx, ty, passable) {
+  const prev = new Map(); const seen = new Set([sy * w + sx]);
+  const q = [[sx, sy]];
+  const ok = passable || (t => t !== T.WALL);
+  while (q.length) {
+    const [x, y] = q.shift();
+    if (x === tx && y === ty) break;
+    for (const [dx, dy] of DIRS) {
+      const nx = x + dx, ny = y + dy, k = ny * w + nx;
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h || seen.has(k) || !ok(grid[k], nx, ny)) continue;
+      seen.add(k); prev.set(k, y * w + x); q.push([nx, ny]);
+    }
+  }
+  if (!seen.has(ty * w + tx)) return [];
+  const path = []; let k = ty * w + tx;
+  while (k !== undefined) { path.push([k % w, Math.floor(k / w)]); k = prev.get(k); }
+  return path.reverse();
 }
